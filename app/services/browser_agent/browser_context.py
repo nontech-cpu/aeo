@@ -42,6 +42,7 @@ class BrowserContextManager:
     _playwright = None
     _browser: Optional[Browser] = None
     _context: Optional[BrowserContext] = None
+    _resolved_user_agent: Optional[str] = None
     _user_data_dir = Path(__file__).resolve().parent.parent.parent.parent / "data" / "browser_session"
 
     _loop: Optional[asyncio.AbstractEventLoop] = None
@@ -117,15 +118,35 @@ class BrowserContextManager:
         await cls.close_persistent_context()
         if cls._browser is None or not cls._browser.is_connected():
             cls._browser = await cls._playwright.chromium.launch(headless=headless, args=BROWSER_ARGS)
+            cls._resolved_user_agent = None
         return cls._browser
+
+    @classmethod
+    async def get_effective_user_agent(cls, headless: bool = True) -> str:
+        """Matches Playwright Chromium's actual major version (stripping HeadlessChrome) to avoid UA/TLS mismatches."""
+        if cls._resolved_user_agent:
+            return cls._resolved_user_agent
+        try:
+            browser = await cls.get_browser(headless=headless)
+            probe_ctx = await browser.new_context(ignore_https_errors=True)
+            probe_page = await probe_ctx.new_page()
+            raw_ua = await probe_page.evaluate("navigator.userAgent")
+            await probe_ctx.close()
+            if raw_ua:
+                cls._resolved_user_agent = raw_ua.replace("HeadlessChrome/", "Chrome/")
+                return cls._resolved_user_agent
+        except Exception as e:
+            logger.debug(f"Could not probe native Chromium UA, falling back to settings.USER_AGENT: {e}")
+        return settings.USER_AGENT
 
     @classmethod
     async def create_isolated_context(cls, headless: bool = True) -> BrowserContext:
         """Creates a lightweight isolated BrowserContext (ideal for parallel concurrent tabs)."""
         browser = await cls.get_browser(headless=headless)
+        ua = await cls.get_effective_user_agent(headless=headless)
         ctx = await browser.new_context(
             viewport={"width": 1280, "height": 720},
-            user_agent=settings.USER_AGENT,
+            user_agent=ua,
             ignore_https_errors=True,
         )
         await ctx.add_init_script(STEALTH_SCRIPT)
@@ -136,6 +157,7 @@ class BrowserContextManager:
         """Returns the persistent context (preserves login cookies), closing any separate shared browser first."""
         cls._user_data_dir.mkdir(parents=True, exist_ok=True)
         await cls._ensure_playwright()
+        ua = await cls.get_effective_user_agent(headless=headless)
         await cls.close_browser()
 
         if cls._context is None:
@@ -144,7 +166,7 @@ class BrowserContextManager:
                     user_data_dir=str(cls._user_data_dir),
                     headless=headless,
                     viewport={"width": 1280, "height": 720},
-                    user_agent=settings.USER_AGENT,
+                    user_agent=ua,
                     args=BROWSER_ARGS,
                     ignore_https_errors=True,
                 )

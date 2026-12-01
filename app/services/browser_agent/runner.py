@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from typing import List, Callable, Optional
+from contextlib import nullcontext
+from typing import List, Callable, Optional, Dict, Any
 from app.schemas.search_schema import ModelExecutionResult, AgentChoice
 from app.schemas.prompt_schema import SearchPrompt
 from app.services.browser_agent.browser_context import BrowserContextManager
@@ -8,6 +9,72 @@ from app.services.browser_agent.chatgpt_driver import ChatGPTDriver
 from app.services.browser_agent.gemini_driver import GeminiDriver
 
 logger = logging.getLogger(__name__)
+
+
+class _EngineContextPool:
+    """
+    Reuses a lightweight isolated context briefly (up to 2 queries) so Gemini keeps warmed session state
+    without hitting anonymous search throttles, and rotates cleanly on stalls or failures.
+    """
+
+    def __init__(self, headless: bool, max_reuses: int = 2):
+        self.headless = headless
+        self.max_reuses = max_reuses
+        self._lock = asyncio.Lock()
+        self._state: Dict[str, Dict[str, Any]] = {}
+        self._retired: List[Any] = []
+
+    async def _safe_close_ctx(self, ctx):
+        if ctx is None:
+            return
+        try:
+            await asyncio.wait_for(ctx.close(), timeout=5)
+        except Exception:
+            pass
+
+    async def acquire(self, engine: str, force_fresh: bool = False):
+        async with self._lock:
+            st = self._state.setdefault(engine, {"ctx": None, "uses": 0, "refs": 0})
+            ctx = st["ctx"]
+            needs_rotate = force_fresh or ctx is None or st["uses"] >= self.max_reuses
+            if needs_rotate:
+                if ctx is not None:
+                    if st["refs"] == 0:
+                        await self._safe_close_ctx(ctx)
+                    else:
+                        self._retired.append(ctx)
+                ctx = await BrowserContextManager.create_isolated_context(headless=self.headless)
+                st["ctx"] = ctx
+                st["uses"] = 0
+            st["uses"] += 1
+            st["refs"] += 1
+            return ctx
+
+    async def release(self, engine: str, ctx, failed: bool = False):
+        async with self._lock:
+            st = self._state.get(engine)
+            if not st or st["ctx"] is not ctx:
+                if ctx in self._retired and not ctx.pages:
+                    self._retired.remove(ctx)
+                    await self._safe_close_ctx(ctx)
+                return
+            st["refs"] = max(0, st["refs"] - 1)
+            if failed:
+                st["uses"] = self.max_reuses
+                if st["refs"] == 0:
+                    await self._safe_close_ctx(ctx)
+                    st["ctx"] = None
+
+    async def close_all(self):
+        async with self._lock:
+            for st in self._state.values():
+                await self._safe_close_ctx(st.get("ctx"))
+                st["ctx"] = None
+                st["uses"] = 0
+                st["refs"] = 0
+            for rctx in self._retired:
+                await self._safe_close_ctx(rctx)
+            self._retired.clear()
 
 
 class BrowserAuditRunner:
@@ -46,6 +113,7 @@ class BrowserAuditRunner:
         total_prompts: int,
         sem: asyncio.Semaphore,
         global_sem: asyncio.Semaphore,
+        ctx_pool: _EngineContextPool,
         headless: bool,
         is_cloud: bool,
         progress_cb: Callable[[str], None],
@@ -54,26 +122,32 @@ class BrowserAuditRunner:
         async with sem:
             async with global_sem:
                 last_err = None
-                for attempt in range(2):
+                max_attempts = 3 if engine == "gemini" else 2
+                driver_timeout = 60 if engine == "gemini" else 55
+                wait_timeout = 80 if engine == "gemini" else 75
+
+                for attempt in range(max_attempts):
                     ctx = None
+                    page = None
+                    failed = False
                     try:
-                        ctx = await BrowserContextManager.create_isolated_context(headless=headless)
+                        ctx = await ctx_pool.acquire(engine, force_fresh=(attempt > 0))
                         page = await ctx.new_page()
                         label = "ChatGPT" if engine == "chatgpt" else "Gemini"
                         if attempt == 0:
                             progress_cb(f"{label} Worker -> Executing Prompt {idx}/{total_prompts}: '{prompt.prompt_text}'")
                         else:
-                            progress_cb(f"{label} Worker -> Retrying Prompt {idx}/{total_prompts}...")
+                            progress_cb(f"{label} Worker -> Retrying Prompt {idx}/{total_prompts} (attempt {attempt + 1}/{max_attempts})...")
 
                         if engine == "chatgpt":
                             clean_text, clean_html, sources = await asyncio.wait_for(
-                                ChatGPTDriver.execute_query_rich(page, prompt.prompt_text, fresh_chat=True, timeout_seconds=55),
-                                timeout=75,
+                                ChatGPTDriver.execute_query_rich(page, prompt.prompt_text, fresh_chat=True, timeout_seconds=driver_timeout),
+                                timeout=wait_timeout,
                             )
                         else:
                             clean_text, clean_html, sources = await asyncio.wait_for(
-                                GeminiDriver.execute_query_rich(page, prompt.prompt_text, fresh_chat=True, timeout_seconds=55),
-                                timeout=75,
+                                GeminiDriver.execute_query_rich(page, prompt.prompt_text, fresh_chat=True, timeout_seconds=driver_timeout),
+                                timeout=wait_timeout,
                             )
 
                         res = ModelExecutionResult(
@@ -88,22 +162,25 @@ class BrowserAuditRunner:
                         last_err = None
                         break
                     except Exception as e:
+                        failed = True
                         last_err = e
-                        logger.warning(f"{engine} Prompt #{prompt.id} attempt {attempt + 1} failed: {e}")
+                        logger.warning(f"{engine} Prompt #{prompt.id} attempt {attempt + 1}/{max_attempts} failed: {e}")
                         err_lower = str(e).lower()
-                        if is_cloud or "crashed" in err_lower or "closed" in err_lower:
-                            # Recycle Chromium after crash / on cloud so fresh renderer launches cleanly
+                        if "crashed" in err_lower or "closed" in err_lower or "target" in err_lower:
+                            await ctx_pool.close_all()
                             await BrowserContextManager.restart_browser(headless=headless)
                             await asyncio.sleep(1.0)
                     finally:
-                        if ctx is not None:
+                        if page is not None:
                             try:
-                                await asyncio.wait_for(ctx.close(), timeout=5)
+                                await asyncio.wait_for(page.close(), timeout=5)
                             except Exception:
                                 pass
+                        if ctx is not None:
+                            await ctx_pool.release(engine, ctx, failed=failed)
 
                 if last_err is not None:
-                    logger.error(f"{engine} Prompt #{prompt.id} failed after retry: {last_err}")
+                    logger.error(f"{engine} Prompt #{prompt.id} failed after retries: {last_err}")
                     res = ModelExecutionResult(
                         engine=engine,
                         prompt_id=prompt.id,
@@ -131,52 +208,61 @@ class BrowserAuditRunner:
     ) -> List[ModelExecutionResult]:
 
         is_cloud = BrowserContextManager.is_cloud_runtime()
-        # Free any persistent browser left open from Step 1 prompt generation to keep RAM low
-        await BrowserContextManager.close_persistent_context()
+        lock_ctx = BrowserContextManager.get_worker_lock() if is_cloud else nullcontext()
 
-        effective_per_engine = 1 if is_cloud else concurrency_per_engine
-        global_cap = 1 if is_cloud else max(effective_per_engine * 2, 2)
+        async with lock_ctx:
+            # Free any persistent browser left open from Step 1 prompt generation to keep RAM low
+            await BrowserContextManager.close_persistent_context()
 
-        total_tasks = len(prompts) * (2 if agent_choice == AgentChoice.ALL else 1)
-        completed_count = 0
+            effective_per_engine = 1 if is_cloud else concurrency_per_engine
+            global_cap = 1 if is_cloud else max(effective_per_engine * 2, 2)
 
-        def _emit(msg: str, increment: bool = False):
-            nonlocal completed_count
-            if increment:
-                completed_count += 1
-            pct = int((completed_count / max(total_tasks, 1)) * 82) + 8
-            logger.info(msg)
-            if on_progress:
-                on_progress(min(pct, 90), msg)
+            total_tasks = len(prompts) * (2 if agent_choice == AgentChoice.ALL else 1)
+            completed_count = 0
 
-        def _on_res(res: ModelExecutionResult):
-            _emit(f"Saved [{res.engine.upper()}] Prompt #{res.prompt_id} result.", increment=True)
-            if on_result:
-                on_result(res)
+            def _emit(msg: str, increment: bool = False):
+                nonlocal completed_count
+                if increment:
+                    completed_count += 1
+                pct = int((completed_count / max(total_tasks, 1)) * 82) + 8
+                logger.info(msg)
+                if on_progress:
+                    on_progress(min(pct, 90), msg)
 
-        if is_cloud:
-            _emit("Cloud container detected: running memory-safe single-tab browser execution...")
+            def _on_res(res: ModelExecutionResult):
+                _emit(f"Saved [{res.engine.upper()}] Prompt #{res.prompt_id} result.", increment=True)
+                if on_result:
+                    on_result(res)
 
-        gpt_sem = asyncio.Semaphore(effective_per_engine)
-        gem_sem = asyncio.Semaphore(effective_per_engine)
-        global_sem = asyncio.Semaphore(global_cap)
+            if is_cloud:
+                _emit("Cloud container detected: running memory-safe single-tab browser execution...")
 
-        tasks = []
-        total_p = len(prompts)
+            gpt_sem = asyncio.Semaphore(effective_per_engine)
+            gem_sem = asyncio.Semaphore(effective_per_engine)
+            global_sem = asyncio.Semaphore(global_cap)
+            ctx_pool = _EngineContextPool(headless=headless, max_reuses=2)
 
-        if agent_choice in [AgentChoice.CHATGPT, AgentChoice.ALL]:
-            _emit(f"Launching {min(effective_per_engine, total_p)} ChatGPT worker(s)...")
-            for idx, p in enumerate(prompts, start=1):
-                tasks.append(
-                    cls._run_single_worker("chatgpt", p, idx, total_p, gpt_sem, global_sem, headless, is_cloud, _emit, _on_res)
-                )
+            tasks = []
+            total_p = len(prompts)
 
-        if agent_choice in [AgentChoice.GEMINI, AgentChoice.ALL]:
-            _emit(f"Launching {min(effective_per_engine, total_p)} Gemini worker(s)...")
-            for idx, p in enumerate(prompts, start=1):
-                tasks.append(
-                    cls._run_single_worker("gemini", p, idx, total_p, gem_sem, global_sem, headless, is_cloud, _emit, _on_res)
-                )
+            if agent_choice in [AgentChoice.CHATGPT, AgentChoice.ALL]:
+                _emit(f"Launching {min(effective_per_engine, total_p)} ChatGPT worker(s)...")
+                for idx, p in enumerate(prompts, start=1):
+                    tasks.append(
+                        cls._run_single_worker("chatgpt", p, idx, total_p, gpt_sem, global_sem, ctx_pool, headless, is_cloud, _emit, _on_res)
+                    )
 
-        results = await asyncio.gather(*tasks, return_exceptions=False)
-        return list(results)
+            if agent_choice in [AgentChoice.GEMINI, AgentChoice.ALL]:
+                _emit(f"Launching {min(effective_per_engine, total_p)} Gemini worker(s)...")
+                for idx, p in enumerate(prompts, start=1):
+                    tasks.append(
+                        cls._run_single_worker("gemini", p, idx, total_p, gem_sem, global_sem, ctx_pool, headless, is_cloud, _emit, _on_res)
+                    )
+
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=False)
+                return list(results)
+            finally:
+                await ctx_pool.close_all()
+                if is_cloud:
+                    await BrowserContextManager.close_browser()
