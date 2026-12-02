@@ -29,7 +29,10 @@ class ChatGPTDriver:
         "error in body stream",
         "load failed",
         "log in to continue",
+        "log in for advice",
+        "sign up for free",
         "verify you are human",
+        "continue with google",
     )
 
     @classmethod
@@ -37,6 +40,8 @@ class ChatGPTDriver:
         clean = " ".join((text or "").lower().split())
         if not clean or len(clean) > 260:
             return False
+        if "log in" in clean and "sign up" in clean:
+            return True
         return any(marker in clean for marker in cls.SOFT_ERROR_MARKERS)
 
     @classmethod
@@ -45,6 +50,18 @@ class ChatGPTDriver:
             if "chatgpt.com" in page.url:
                 return page
         return await context.new_page()
+
+    @classmethod
+    async def _extract_assistant_text_and_html(cls, msg_node) -> Tuple[str, str]:
+        """Reads assistant markdown content cleanly, excluding inline login upsell banners."""
+        md_loc = msg_node.locator('[data-assistant-markdown-root], .markdown').first
+        if await md_loc.count() > 0:
+            raw_html = await md_loc.inner_html(timeout=5000)
+            native_txt = (await md_loc.inner_text(timeout=5000)).strip()
+            return native_txt, raw_html
+        raw_html = await msg_node.inner_html(timeout=5000)
+        _, clean_txt, _ = sanitize_ai_response_html(raw_html)
+        return clean_txt, raw_html
 
     @classmethod
     async def execute_query_rich(
@@ -101,21 +118,17 @@ class ChatGPTDriver:
             while time.monotonic() < deadline:
                 await asyncio.sleep(poll_interval)
 
-                guest_complete_sel = 'li[data-message-role="assistant"][data-message-complete]'
-                if await page.locator(guest_complete_sel).count() > prev_count:
-                    txt = (await page.locator(guest_complete_sel).last.inner_text(timeout=5000)).strip()
-                    if txt:
-                        if cls._is_soft_error_response(txt):
-                            raise RuntimeError(f"ChatGPT returned transient error/limit message: {txt}")
-                        last_text = txt
-                        break
-
                 current_count = await page.locator(assistant_sel).count()
                 if current_count > prev_count:
-                    current_txt = (await page.locator(assistant_sel).last.inner_text(timeout=5000)).strip()
-                    if current_txt and cls._is_soft_error_response(current_txt):
-                        raise RuntimeError(f"ChatGPT returned transient error/limit message: {current_txt}")
+                    last_node = page.locator(assistant_sel).last
+                    current_txt, _ = await cls._extract_assistant_text_and_html(last_node)
                     stop_visible = await page.locator('button[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop streaming"]').first.is_visible()
+
+                    guest_complete = await page.locator('li[data-message-role="assistant"][data-message-complete]').count() > prev_count
+                    if guest_complete and current_txt and not stop_visible:
+                        last_text = current_txt
+                        break
+
                     if not stop_visible and current_txt:
                         if current_txt == last_text:
                             stable_ticks += 1
@@ -125,6 +138,7 @@ class ChatGPTDriver:
                         if stable_ticks >= 2:
                             break
                     elif current_txt:
+                        stable_ticks = 0
                         last_text = current_txt
                 if not last_text and time.monotonic() >= first_token_deadline:
                     raise TimeoutError("ChatGPT stalled before generating text")
@@ -135,11 +149,19 @@ class ChatGPTDriver:
             if cls._is_soft_error_response(last_text):
                 raise RuntimeError(f"ChatGPT returned transient error/limit message: {last_text}")
 
-            # Extract clean semantic HTML & layout-aware normalized text from assistant node
+            # Extract clean semantic HTML & layout-aware normalized text from markdown root + any outer citation pills
             last_msg_node = page.locator(assistant_sel).last
-            raw_html = await last_msg_node.inner_html()
-            native_text = (await last_msg_node.inner_text()).strip() or last_text
-            clean_html, clean_text, sources = sanitize_ai_response_html(raw_html, native_inner_text=native_text)
+            native_text, md_html = await cls._extract_assistant_text_and_html(last_msg_node)
+            clean_html, clean_text, sources = sanitize_ai_response_html(md_html, native_inner_text=native_text or last_text)
+
+            try:
+                outer_html = await last_msg_node.inner_html(timeout=5000)
+                _, _, outer_sources = sanitize_ai_response_html(outer_html)
+                for s in outer_sources:
+                    if s not in sources:
+                        sources.append(s)
+            except Exception:
+                pass
 
             if cls._is_soft_error_response(clean_text):
                 raise RuntimeError(f"ChatGPT returned transient error/limit message: {clean_text}")

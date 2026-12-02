@@ -17,12 +17,15 @@ class _EngineContextPool:
     without hitting anonymous search throttles, and rotates cleanly on stalls or failures.
     """
 
-    def __init__(self, headless: bool, max_reuses: int = 2):
+    def __init__(self, headless: bool, max_reuses_by_engine: Optional[Dict[str, int]] = None):
         self.headless = headless
-        self.max_reuses = max_reuses
+        self.max_reuses_by_engine = max_reuses_by_engine or {"chatgpt": 1, "gemini": 2}
         self._lock = asyncio.Lock()
         self._state: Dict[str, Dict[str, Any]] = {}
         self._retired: List[Any] = []
+
+    def _limit_for(self, engine: str) -> int:
+        return self.max_reuses_by_engine.get(engine, 1)
 
     async def _safe_close_ctx(self, ctx):
         if ctx is None:
@@ -36,7 +39,8 @@ class _EngineContextPool:
         async with self._lock:
             st = self._state.setdefault(engine, {"ctx": None, "uses": 0, "refs": 0})
             ctx = st["ctx"]
-            needs_rotate = force_fresh or ctx is None or st["uses"] >= self.max_reuses
+            limit = self._limit_for(engine)
+            needs_rotate = force_fresh or ctx is None or st["uses"] >= limit
             if needs_rotate:
                 if ctx is not None:
                     if st["refs"] == 0:
@@ -60,7 +64,7 @@ class _EngineContextPool:
                 return
             st["refs"] = max(0, st["refs"] - 1)
             if failed:
-                st["uses"] = self.max_reuses
+                st["uses"] = self._limit_for(engine)
                 if st["refs"] == 0:
                     await self._safe_close_ctx(ctx)
                     st["ctx"] = None
@@ -122,7 +126,7 @@ class BrowserAuditRunner:
         async with sem:
             async with global_sem:
                 last_err = None
-                max_attempts = 3 if engine == "gemini" else 2
+                max_attempts = 2
                 driver_timeout = 52 if engine == "gemini" else 48
                 wait_timeout = 68 if engine == "gemini" else 62
 
@@ -240,7 +244,7 @@ class BrowserAuditRunner:
             gpt_sem = asyncio.Semaphore(effective_per_engine)
             gem_sem = asyncio.Semaphore(effective_per_engine)
             global_sem = asyncio.Semaphore(global_cap)
-            ctx_pool = _EngineContextPool(headless=headless, max_reuses=2)
+            ctx_pool = _EngineContextPool(headless=headless, max_reuses_by_engine={"chatgpt": 1, "gemini": 2})
 
             tasks = []
             total_p = len(prompts)

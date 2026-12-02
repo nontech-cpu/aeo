@@ -160,9 +160,12 @@ def sanitize_ai_response_html(raw_html: str, native_inner_text: str = "") -> Tup
 
     soup = BeautifulSoup(raw_html, "html.parser")
 
-    # 1. Remove UI chrome, buttons, icons, maps, interactive quiz forms, scripts
+    # 1. Remove UI chrome, buttons, icons, maps, interactive quiz forms, inline login upsells, scripts
     for junk in soup(["button", "svg", "style", "script", "audio", "video", "noscript", "iframe", "img", "form", "input", "label", "canvas", "select"]):
         junk.decompose()
+
+    for upsell in soup.select('[data-conversation-inline-beacon-slot], [data-beacon-id="no_auth_login_upsell_banner"], [data-message-intervention]'):
+        upsell.decompose()
 
     for hidden in soup.find_all(attrs={"aria-hidden": "true"}):
         hidden.decompose()
