@@ -7,11 +7,12 @@ from app.services.html_sanitizer import sanitize_ai_response_html, clean_citatio
 
 logger = logging.getLogger(__name__)
 
+
 class GeminiDriver:
     """
     High-speed Google Gemini Browser Driver.
-    - Uses element-scoped fill/press (safe for parallel isolated contexts).
-    - Zero arbitrary post-goto sleeps.
+    - Waits for Angular composer hydration and uses Send button + fallback Enter.
+    - Detects transient Gemini soft errors and search hangs early so retries rotate contexts cleanly.
     - Extracts clean semantic HTML (preserving comparison tables) + normalized plain text + citations.
     """
 
@@ -91,7 +92,7 @@ class GeminiDriver:
 
             start_ts = time.monotonic()
             deadline = start_ts + timeout_seconds
-            # Fail fast if Gemini gets stuck in "Searching the web" without producing a single char
+            # Fail fast if Gemini gets stuck in "Searching the web" without producing text
             first_token_deadline = start_ts + min(28, max(20, int(timeout_seconds * 0.5)))
             poll_interval = 0.5
             last_text = ""
@@ -150,7 +151,7 @@ class GeminiDriver:
                 for s in outer_sources:
                     if s not in sources:
                         sources.append(s)
-                # Inspect data-url / citation attributes that Gemini puts on custom source cards
+                # Inspect data-url attributes that Gemini puts on custom source cards
                 try:
                     data_urls = await container.evaluate(
                         "el => Array.from(el.querySelectorAll('[data-url]')).map(n => n.getAttribute('data-url')).filter(Boolean)"

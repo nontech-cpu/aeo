@@ -115,7 +115,7 @@
         <svg class="w-8 h-8" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg>
       </div>
       <h3 class="text-lg font-semibold text-stone-900 mb-1">ShapeBytesAEO is Crawling &amp; Analyzing Your Website...</h3>
-      <p class="text-xs text-stone-500">Rendering JavaScript pages, scanning services, and formulating 10 tailored discovery prompts.</p>
+      <p id="crawl-status-msg" class="text-xs text-stone-500">Rendering JavaScript pages, scanning services, and formulating 10 tailored discovery prompts.</p>
     </div>
 
     <!-- Step 2: Review Prompts & Competitors -->
@@ -422,6 +422,7 @@
     let customCompetitors = [];
     let customPrompts = [];
     let pollTimer = null;
+    let crawlPollTimer = null;
 
     function escapeHtml(str) {
       if (!str) return "";
@@ -437,6 +438,31 @@
       document.getElementById("step-setup").classList.remove("hidden");
     }
 
+    function applyGeneratedProfile(data) {
+      generatedData = data;
+      customCompetitors = Array.isArray(generatedData.suggested_competitors) ? [...generatedData.suggested_competitors] : [];
+      customPrompts = [];
+
+      document.getElementById("detected-brand").innerText = generatedData.brand_name;
+      document.getElementById("detected-category").innerText = `${generatedData.business_category} · ${generatedData.detected_location}`;
+      document.getElementById("detected-summary").innerText = generatedData.business_summary || "";
+
+      const svcContainer = document.getElementById("detected-services");
+      svcContainer.innerHTML = "";
+      (generatedData.key_services || []).forEach(svc => {
+        const pill = document.createElement("span");
+        pill.className = "text-[11px] px-2.5 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 font-medium";
+        pill.innerText = svc;
+        svcContainer.appendChild(pill);
+      });
+
+      renderCompetitorTags();
+      renderPromptsList();
+
+      document.getElementById("crawl-loading").classList.add("hidden");
+      document.getElementById("step-review").classList.remove("hidden");
+    }
+
     async function analyzeWebsite() {
       const btnAnalyze = document.getElementById("btn-analyze");
       if (btnAnalyze.disabled) return;
@@ -447,49 +473,91 @@
         return;
       }
 
+      if (crawlPollTimer) {
+        clearInterval(crawlPollTimer);
+        crawlPollTimer = null;
+      }
+
       btnAnalyze.disabled = true;
+      const statusEl = document.getElementById("crawl-status-msg");
+      if (statusEl) {
+        statusEl.innerText = "Starting deep website crawl & initializing AI prompt analysis...";
+      }
       document.getElementById("step-setup").classList.add("hidden");
       document.getElementById("crawl-loading").classList.remove("hidden");
 
       try {
-        const response = await fetch("/api/v1/crawl-and-suggest", {
+        const startResp = await fetch("/api/v1/start-crawl", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url: url })
         });
 
-        if (!response.ok) {
-          const err = await response.json().catch(() => ({}));
-          throw new Error(err.detail || "Crawl failed with status " + response.status);
+        if (!startResp.ok) {
+          const err = await startResp.json().catch(() => ({}));
+          throw new Error(err.detail || "Failed to start crawl (status " + startResp.status + ")");
         }
 
-        generatedData = await response.json();
-        customCompetitors = Array.isArray(generatedData.suggested_competitors) ? [...generatedData.suggested_competitors] : [];
-        customPrompts = [];
+        const { crawl_id } = await startResp.json();
+        const maxWaitMs = 5 * 60 * 1000;
+        const startedAt = Date.now();
+        let transientErrors = 0;
 
-        document.getElementById("detected-brand").innerText = generatedData.brand_name;
-        document.getElementById("detected-category").innerText = `${generatedData.business_category} · ${generatedData.detected_location}`;
-        document.getElementById("detected-summary").innerText = generatedData.business_summary || "";
+        crawlPollTimer = setInterval(async () => {
+          try {
+            if (Date.now() - startedAt > maxWaitMs) {
+              clearInterval(crawlPollTimer);
+              crawlPollTimer = null;
+              btnAnalyze.disabled = false;
+              alert("Website analysis timed out after 5 minutes. Please check the URL or try again.");
+              document.getElementById("crawl-loading").classList.add("hidden");
+              document.getElementById("step-setup").classList.remove("hidden");
+              return;
+            }
 
-        const svcContainer = document.getElementById("detected-services");
-        svcContainer.innerHTML = "";
-        (generatedData.key_services || []).forEach(svc => {
-          const pill = document.createElement("span");
-          pill.className = "text-[11px] px-2.5 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 font-medium";
-          pill.innerText = svc;
-          svcContainer.appendChild(pill);
-        });
+            const statusResp = await fetch(`/api/v1/crawl-status/${crawl_id}`);
+            if (!statusResp.ok) {
+              if (statusResp.status === 404) {
+                throw new Error("Crawl session expired on server (redeployed or restarted). Please retry.");
+              }
+              return;
+            }
 
-        renderCompetitorTags();
-        renderPromptsList();
+            transientErrors = 0;
+            const job = await statusResp.json();
+            if (statusEl && job.current_message) {
+              statusEl.innerText = job.current_message;
+            }
 
-        document.getElementById("crawl-loading").classList.add("hidden");
-        document.getElementById("step-review").classList.remove("hidden");
+            if (job.status === "completed" && job.result) {
+              clearInterval(crawlPollTimer);
+              crawlPollTimer = null;
+              btnAnalyze.disabled = false;
+              applyGeneratedProfile(job.result);
+            } else if (job.status === "failed") {
+              clearInterval(crawlPollTimer);
+              crawlPollTimer = null;
+              btnAnalyze.disabled = false;
+              alert("Error analyzing website: " + (job.error || job.current_message || "Unknown error"));
+              document.getElementById("crawl-loading").classList.add("hidden");
+              document.getElementById("step-setup").classList.remove("hidden");
+            }
+          } catch (pollErr) {
+            transientErrors += 1;
+            if (transientErrors >= 5 || String(pollErr.message || "").includes("expired")) {
+              clearInterval(crawlPollTimer);
+              crawlPollTimer = null;
+              btnAnalyze.disabled = false;
+              alert("Error analyzing website: " + pollErr.message);
+              document.getElementById("crawl-loading").classList.add("hidden");
+              document.getElementById("step-setup").classList.remove("hidden");
+            }
+          }
+        }, 1500);
       } catch (err) {
         alert("Error analyzing website: " + err.message);
         document.getElementById("crawl-loading").classList.add("hidden");
         document.getElementById("step-setup").classList.remove("hidden");
-      } finally {
         btnAnalyze.disabled = false;
       }
     }

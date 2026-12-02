@@ -80,7 +80,7 @@ class _EngineContextPool:
 class BrowserAuditRunner:
     """
     High-Speed Parallel Multi-Tab Browser Audit Runner.
-    Runs ChatGPT and Gemini using isolated worker contexts per query,
+    Runs ChatGPT and Gemini using pooled isolated worker contexts,
     automatically throttling to single-tab sequential execution on RAM-constrained cloud containers.
     """
 

@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional
 from app.schemas.evaluation_schema import PromptAuditItem
+from app.schemas.prompt_schema import GeneratedPromptsResponse
 from app.schemas.search_schema import AgentChoice
 
 class AuditRequest(BaseModel):
@@ -68,6 +69,13 @@ class FullAuditReport(BaseModel):
     
     # Ready-to-copy Prompt for ChatGPT / Consultant
     chatgpt_consultant_prompt: str = Field(..., description="Formatted prompt for ChatGPT to get custom recommendations")
+
+class CrawlJobStatus(BaseModel):
+    crawl_id: str
+    status: str = Field(..., description="'queued', 'crawling', 'analyzing', 'completed', 'failed'")
+    current_message: str = "Initializing website crawl..."
+    error: Optional[str] = None
+    result: Optional[GeneratedPromptsResponse] = None
 
 class AuditJobStatus(BaseModel):
     audit_id: str

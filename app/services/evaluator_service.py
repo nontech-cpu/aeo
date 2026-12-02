@@ -508,7 +508,10 @@ class LLMEvaluatorService:
                     page = await driver.get_or_create_page(ctx)
 
                 logger.info(f"Running LLM-as-a-judge batch evaluation via {driver_name} tab...")
-                raw_eval_text, _ = await driver.execute_query(page, eval_input, fresh_chat=True, timeout_seconds=90)
+                raw_eval_text, _ = await asyncio.wait_for(
+                    driver.execute_query(page, eval_input, fresh_chat=True, timeout_seconds=90),
+                    timeout=110,
+                )
                 parsed_json = extract_json_object(raw_eval_text)
                 return BatchEvaluationBundle.model_validate(parsed_json)
             except Exception as e:

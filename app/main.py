@@ -15,7 +15,7 @@ from app.config import settings
 from app.schemas.crawler_schema import WebsiteCrawlRequest
 from app.schemas.prompt_schema import GeneratedPromptsResponse, SearchPrompt
 from app.schemas.evaluation_schema import PromptAuditItem
-from app.schemas.report_schema import AuditRequest, FullAuditReport, CompetitorStat, AuditJobStatus
+from app.schemas.report_schema import AuditRequest, FullAuditReport, CompetitorStat, AuditJobStatus, CrawlJobStatus
 from app.schemas.search_schema import AgentChoice, ModelExecutionResult
 from app.services.crawler_service import WebsiteCrawler
 from app.services.prompt_service import PromptGeneratorService
@@ -45,6 +45,7 @@ app.add_middleware(
 )
 
 # In-memory job tracking & completed audit reports store
+CRAWL_JOBS: Dict[str, CrawlJobStatus] = {}
 AUDIT_JOBS: Dict[str, AuditJobStatus] = {}
 AUDIT_REPORTS_STORE: Dict[str, FullAuditReport] = {}
 BACKGROUND_TASKS: Dict[str, asyncio.Task] = {}
@@ -84,6 +85,52 @@ async def crawl_and_suggest_prompts(payload: WebsiteCrawlRequest):
         err_msg = f"{type(e).__name__}: {str(e) or repr(e)}"
         logger.error(f"Error in crawl-and-suggest: {err_msg}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to crawl and analyze website: {err_msg}")
+
+async def _execute_crawl_job(crawl_id: str, payload: WebsiteCrawlRequest):
+    job = CRAWL_JOBS[crawl_id]
+    try:
+        job.status = "crawling"
+        job.current_message = f"Crawling {payload.url} & scanning internal service pages..."
+        logger.info(f"[Crawl Job {crawl_id}] Starting crawl for: {payload.url}")
+        crawl_result = await WebsiteCrawler.crawl(payload.url)
+
+        job.status = "analyzing"
+        job.current_message = f"Extracted {crawl_result.character_count} chars from '{crawl_result.title}'. Generating 10 buyer prompts..."
+
+        def on_crawl_progress(msg: str):
+            job.current_message = msg
+
+        prompts_response = await PromptGeneratorService.generate_10_prompts(crawl_result, on_progress=on_crawl_progress)
+        job.result = prompts_response
+        job.status = "completed"
+        job.current_message = "Website profile and 10 unbiased prompts ready!"
+    except Exception as e:
+        err_msg = f"{type(e).__name__}: {str(e) or repr(e)}"
+        logger.error(f"[Crawl Job {crawl_id}] Failed: {err_msg}", exc_info=True)
+        job.status = "failed"
+        job.error = err_msg
+        job.current_message = f"Crawl failed: {err_msg}"
+
+@app.post("/api/v1/start-crawl")
+async def start_crawl_job(payload: WebsiteCrawlRequest):
+    """Starts Step 1 website crawl + prompt generation asynchronously to prevent cloud HTTP gateway timeouts."""
+    crawl_id = str(uuid.uuid4())
+    CRAWL_JOBS[crawl_id] = CrawlJobStatus(
+        crawl_id=crawl_id,
+        status="queued",
+        current_message="Queued website crawl & AI prompt generation...",
+    )
+    task = asyncio.create_task(_execute_crawl_job(crawl_id, payload))
+    BACKGROUND_TASKS[crawl_id] = task
+    return {"crawl_id": crawl_id}
+
+@app.get("/api/v1/crawl-status/{crawl_id}", response_model=CrawlJobStatus)
+async def get_crawl_status(crawl_id: str):
+    """Returns live Step 1 crawl status and GeneratedPromptsResponse when completed."""
+    job = CRAWL_JOBS.get(crawl_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Crawl job not found")
+    return job
 
 async def _execute_audit_job(audit_id: str, payload: AuditRequest):
     """Background worker orchestrating multi-tab browser execution, evaluation, and report synthesis."""
