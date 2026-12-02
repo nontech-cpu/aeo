@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Callable
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
@@ -36,30 +36,19 @@ class BatchPromptEvalItem(BaseModel):
     gemini_competitors: List[str] = Field(default_factory=list)
 
 class BatchEvaluationBundle(BaseModel):
-    evaluations: List[BatchPromptEvalItem]
+    evaluations: List[BatchPromptEvalItem] = Field(default_factory=list)
+    top_competitors: List[str] = Field(default_factory=list)
     competitor_strategy_analysis: str
     actionable_fixes: List[ActionableFix]
 
 BATCH_EVAL_INSTRUCTION = """
 You are an expert AEO/GEO Audit Analyst.
-Review the Target Brand, Website Summary, and the live AI Search responses from ChatGPT and Google Gemini below.
+Review the Target Brand, Website Summary, Visibility Scorecards, Extracted Competitor Mentions, and Cited URLs across all prompts below.
 
 Return ONLY a valid JSON object matching this exact schema:
 {
-  "evaluations": [
-    {
-      "prompt_id": 1,
-      "chatgpt_brand_present": false,
-      "chatgpt_rank": null,
-      "chatgpt_sentiment": "positive | neutral | critical | not_mentioned",
-      "chatgpt_competitors": ["Exact company/brand names recommended by ChatGPT"],
-      "gemini_brand_present": false,
-      "gemini_rank": null,
-      "gemini_sentiment": "positive | neutral | critical | not_mentioned",
-      "gemini_competitors": ["Exact company/brand names recommended by Gemini"]
-    }
-  ],
-  "competitor_strategy_analysis": "Detailed 2-paragraph analysis explaining which competitors won most consistently, what patterns/sources gave them visibility (Google reviews, local directories, Clutch, niche landing pages, etc.), and how they compare to our target brand.",
+  "top_competitors": ["Clean exact competitor brand names that appeared in the answers (never include Target Brand)"],
+  "competitor_strategy_analysis": "Detailed 2-paragraph analysis explaining which competitors won most consistently, what patterns/sources gave them visibility (reviews, directories, schema, comparison pages), and how they compare to the target brand.",
   "actionable_fixes": [
     {
       "priority": "High | Medium | Low",
@@ -71,10 +60,8 @@ Return ONLY a valid JSON object matching this exact schema:
 }
 
 Rules:
-- Extract ALL real competitor brands/agencies/companies mentioned in each ChatGPT and Gemini answer (never fabricate names, and never include the Target Brand itself as a competitor).
-- Set brand_present = true ONLY if the target brand or domain actually appears in that engine's answer or Cited URLs. If an engine result starts with "Execution failed on", set brand_present = false.
-- Provide 4 to 6 high-impact actionable_fixes tailored strictly to this business and the audit evidence.
-- Output ONLY valid JSON.
+- Keep output concise and strictly valid JSON (no markdown commentary).
+- Provide 4 to 6 high-impact actionable_fixes grounded strictly in the observed audit gaps and winning competitor patterns.
 """
 
 def _is_execution_error(text: Optional[str]) -> bool:
@@ -460,21 +447,46 @@ def _extract_deterministic_rank(summary_rows: List[SummaryPointRow], response_te
                 return rank_num
     return None
 
-def _format_dossier_excerpt(text: Optional[str], summary_rows: List[SummaryPointRow], sources: List[str]) -> str:
+def _format_dossier_excerpt(text: Optional[str], summary_rows: List[SummaryPointRow], sources: List[str], verified_present: bool, det_rank: Optional[int]) -> str:
     if _is_execution_error(text):
         return f"Execution failed: {text}"
-    raw = (text or "").strip()
-    if len(raw) <= 3200:
-        body = raw
-    else:
-        body = f"{raw[:1600]}\n...[middle omitted]...\n{raw[-1400:]}"
-    parts = [body]
+    status = f"FOUND (#{det_rank})" if (verified_present and det_rank) else ("FOUND" if verified_present else "NOT FOUND")
+    parts: List[str] = [f"Brand Status: {status}"]
     if summary_rows:
-        idx_labels = [f"#{r.rank or '?'} {r.point_title}" for r in summary_rows[:12]]
-        parts.append("Extracted Items: " + "; ".join(idx_labels))
+        idx_labels = [f"#{r.rank or '?'} {r.point_title}" for r in summary_rows[:8]]
+        parts.append("Recommended Items: " + "; ".join(idx_labels))
+    else:
+        parts.append("Excerpt: " + _truncate_clean(text or "", 260))
     if sources:
-        parts.append("Cited URLs: " + ", ".join(sources[:12]))
-    return "\n".join(parts)
+        parts.append("Cited URLs: " + ", ".join(sources[:5]))
+    return " | ".join(parts)
+
+def _extract_deterministic_competitors_from_rows(
+    summary_rows: List[SummaryPointRow],
+    clean_domain: str,
+    brand_phrases: List[str],
+    compact_tokens: List[str],
+) -> List[str]:
+    comps: List[str] = []
+    skip_prefixes = (
+        "key point #", "execution failed", "response", "recommended",
+        "best ", "top ", "why ", "how ", "what ", "where ", "note", "conclusion",
+    )
+    for row in summary_rows or []:
+        raw_title = (row.point_title or "").strip()
+        if not raw_title or row.is_target_brand:
+            continue
+        clean_title = raw_title.split(" (")[0].strip().rstrip(":-– ")
+        if not clean_title or len(clean_title) > 55 or len(clean_title.split()) > 6:
+            continue
+        low = clean_title.lower()
+        if any(low.startswith(sp) for sp in skip_prefixes):
+            continue
+        if _contains_target_brand(clean_title, "", [], clean_domain, brand_phrases, compact_tokens):
+            continue
+        if clean_title not in comps:
+            comps.append(clean_title)
+    return comps[:8]
 
 def _filter_non_target_competitors(competitors: List[str], clean_domain: str, brand_phrases: List[str], compact_tokens: List[str]) -> List[str]:
     filtered: List[str] = []
@@ -495,38 +507,57 @@ class LLMEvaluatorService:
     """
 
     @classmethod
-    async def _evaluate_via_browser(cls, eval_input: str) -> Optional[BatchEvaluationBundle]:
+    async def _evaluate_via_browser(
+        cls,
+        eval_input: str,
+        on_progress: Optional[Callable[[int, str], None]] = None,
+    ) -> Optional[BatchEvaluationBundle]:
         is_cloud = BrowserContextManager.is_cloud_runtime()
-        for driver_name, driver in [("ChatGPT", ChatGPTDriver), ("Gemini", GeminiDriver)]:
-            ctx = None
-            try:
-                if is_cloud:
-                    ctx = await BrowserContextManager.create_isolated_context(headless=True)
-                    page = await ctx.new_page()
-                else:
-                    ctx = await BrowserContextManager.get_context(headless=True)
-                    page = await driver.get_or_create_page(ctx)
+        cloud_lock = BrowserContextManager.get_worker_lock()
 
-                logger.info(f"Running LLM-as-a-judge batch evaluation via {driver_name} tab...")
-                raw_eval_text, _ = await asyncio.wait_for(
-                    driver.execute_query(page, eval_input, fresh_chat=True, timeout_seconds=90),
-                    timeout=110,
-                )
-                parsed_json = extract_json_object(raw_eval_text)
-                return BatchEvaluationBundle.model_validate(parsed_json)
-            except Exception as e:
-                logger.warning(f"{driver_name} batch evaluation failed: {type(e).__name__}: {e}")
-                err_low = str(e).lower()
-                if is_cloud or "crashed" in err_low or "closed" in err_low:
-                    await BrowserContextManager.close_persistent_context()
-                    await BrowserContextManager.restart_browser(headless=True)
-            finally:
-                if is_cloud and ctx is not None:
+        async def _run_eval() -> Optional[BatchEvaluationBundle]:
+            try:
+                for step_idx, (driver_name, driver) in enumerate([("ChatGPT", ChatGPTDriver), ("Gemini", GeminiDriver)]):
+                    ctx = None
                     try:
-                        await asyncio.wait_for(ctx.close(), timeout=5)
-                    except Exception:
-                        pass
-        return None
+                        if on_progress:
+                            pct = 93 if step_idx == 0 else 95
+                            on_progress(pct, f"Running batch strategy & competitor analysis via {driver_name} tab...")
+                        if is_cloud:
+                            ctx = await BrowserContextManager.create_isolated_context(headless=True)
+                            page = await ctx.new_page()
+                        else:
+                            ctx = await BrowserContextManager.get_context(headless=True)
+                            page = await driver.get_or_create_page(ctx)
+
+                        logger.info(f"Running LLM-as-a-judge batch evaluation via {driver_name} tab ({len(eval_input)} chars)...")
+                        raw_eval_text, _ = await asyncio.wait_for(
+                            driver.execute_query(page, eval_input, fresh_chat=True, timeout_seconds=45),
+                            timeout=60,
+                        )
+                        parsed_json = extract_json_object(raw_eval_text)
+                        return BatchEvaluationBundle.model_validate(parsed_json)
+                    except Exception as e:
+                        logger.warning(f"{driver_name} batch evaluation failed: {type(e).__name__}: {e}")
+                        err_low = str(e).lower()
+                        if is_cloud or "crashed" in err_low or "closed" in err_low:
+                            await BrowserContextManager.close_persistent_context()
+                            await BrowserContextManager.restart_browser(headless=True)
+                    finally:
+                        if is_cloud and ctx is not None:
+                            try:
+                                await asyncio.wait_for(ctx.close(), timeout=5)
+                            except Exception:
+                                pass
+                return None
+            finally:
+                if is_cloud:
+                    await BrowserContextManager.close_browser()
+
+        if is_cloud:
+            async with cloud_lock:
+                return await _run_eval()
+        return await _run_eval()
 
     @staticmethod
     def _build_verified_engine_eval(
@@ -598,7 +629,8 @@ class LLMEvaluatorService:
         target_url: str,
         business_category: str,
         business_summary: str,
-        custom_competitors: List[str]
+        custom_competitors: List[str],
+        on_progress: Optional[Callable[[int, str], None]] = None,
     ) -> Tuple[List[PromptAuditItem], str, List[ActionableFix]]:
 
         parsed_url = urlparse(target_url)
@@ -628,8 +660,10 @@ class LLMEvaluatorService:
                 item.gemini_html = res.response_html
                 item.gemini_sources = res.cited_sources
 
-        # Pre-extract structured answer summary rows for every prompt & engine
+        # Pre-compute deterministic ground-truth presence, ranks, and extracted summary rows for every prompt
         rows_by_prompt: Dict[int, Dict[str, List[SummaryPointRow]]] = {}
+        gpt_hits_det = 0
+        gem_hits_det = 0
         for pid, item in audit_items.items():
             rows_by_prompt[pid] = {
                 "chatgpt": _extract_summary_rows(
@@ -642,24 +676,31 @@ class LLMEvaluatorService:
                 ) if item.gemini_result is not None else [],
             }
 
-        # Build complete untruncated-head+tail evaluation dossier (with extracted items + Cited URLs)
+        # Build compact ~2-4KB strategic dossier so LLM evaluator completes in seconds instead of timing out
         dossier_lines = [
             f"Target Brand: {target_brand}",
             f"Target Domain: {target_domain}",
             f"Business Category: {business_category}",
-            f"Business Summary: {business_summary}",
+            f"Business Summary: {_truncate_clean(business_summary, 280)}",
             f"Custom Competitors Watched: {', '.join(custom_competitors) if custom_competitors else 'None'}",
-            "\n--- SEARCH RESULTS PER PROMPT ---",
+            "\n--- PER-PROMPT AUDIT EVIDENCE ---",
         ]
 
         for item in audit_items.values():
-            dossier_lines.append(f"\n[Prompt #{item.prompt_id}]: {item.prompt_text}")
+            pid = item.prompt_id
+            dossier_lines.append(f"\n[Prompt #{pid}]: {item.prompt_text}")
             if item.chatgpt_result is not None:
-                excerpt = _format_dossier_excerpt(item.chatgpt_result, rows_by_prompt[item.prompt_id]["chatgpt"], item.chatgpt_sources)
-                dossier_lines.append(f"ChatGPT Answer:\n{excerpt}")
+                c_hit = _contains_target_brand(item.chatgpt_result, item.chatgpt_html, item.chatgpt_sources, clean_domain, brand_phrases, compact_tokens)
+                c_rank = _extract_deterministic_rank(rows_by_prompt[pid]["chatgpt"], item.chatgpt_result, clean_domain, brand_phrases, compact_tokens) if c_hit else None
+                if c_hit:
+                    gpt_hits_det += 1
+                dossier_lines.append("ChatGPT -> " + _format_dossier_excerpt(item.chatgpt_result, rows_by_prompt[pid]["chatgpt"], item.chatgpt_sources, c_hit, c_rank))
             if item.gemini_result is not None:
-                excerpt = _format_dossier_excerpt(item.gemini_result, rows_by_prompt[item.prompt_id]["gemini"], item.gemini_sources)
-                dossier_lines.append(f"Gemini Answer:\n{excerpt}")
+                g_hit = _contains_target_brand(item.gemini_result, item.gemini_html, item.gemini_sources, clean_domain, brand_phrases, compact_tokens)
+                g_rank = _extract_deterministic_rank(rows_by_prompt[pid]["gemini"], item.gemini_result, clean_domain, brand_phrases, compact_tokens) if g_hit else None
+                if g_hit:
+                    gem_hits_det += 1
+                dossier_lines.append("Gemini -> " + _format_dossier_excerpt(item.gemini_result, rows_by_prompt[pid]["gemini"], item.gemini_sources, g_hit, g_rank))
 
         eval_input = f"{BATCH_EVAL_INSTRUCTION}\n\n" + "\n".join(dossier_lines)
         bundle: Optional[BatchEvaluationBundle] = None
@@ -700,12 +741,21 @@ class LLMEvaluatorService:
 
         # 3. Live Browser LLM Evaluator (Zero API key required!)
         if bundle is None:
-            bundle = await BrowserContextManager.run(cls._evaluate_via_browser, eval_input)
+            bundle = await BrowserContextManager.run(cls._evaluate_via_browser, eval_input, on_progress)
 
-        eval_map = {ev.prompt_id: ev for ev in bundle.evaluations} if bundle else {}
+        eval_map = {ev.prompt_id: ev for ev in bundle.evaluations} if (bundle and bundle.evaluations) else {}
+        llm_top_comps = _filter_non_target_competitors(bundle.top_competitors, clean_domain, brand_phrases, compact_tokens) if bundle else []
+
         for pid, item in audit_items.items():
             ev = eval_map.get(pid)
             if item.chatgpt_result is not None:
+                det_comps = _extract_deterministic_competitors_from_rows(
+                    rows_by_prompt[pid]["chatgpt"], clean_domain, brand_phrases, compact_tokens
+                )
+                chosen_comps = (ev.chatgpt_competitors if (ev and ev.chatgpt_competitors) else det_comps)
+                if not chosen_comps and llm_top_comps:
+                    low_c = item.chatgpt_result.lower()
+                    chosen_comps = [c for c in llm_top_comps if c.lower() in low_c]
                 item.chatgpt_eval = cls._build_verified_engine_eval(
                     engine="chatgpt",
                     response_text=item.chatgpt_result,
@@ -714,13 +764,20 @@ class LLMEvaluatorService:
                     summary_rows=rows_by_prompt[pid]["chatgpt"],
                     llm_rank=ev.chatgpt_rank if ev else None,
                     llm_sentiment=ev.chatgpt_sentiment if ev else "not_mentioned",
-                    llm_competitors=ev.chatgpt_competitors if ev else [],
+                    llm_competitors=chosen_comps,
                     custom_competitors=custom_competitors,
                     clean_domain=clean_domain,
                     brand_phrases=brand_phrases,
                     compact_tokens=compact_tokens,
                 )
             if item.gemini_result is not None:
+                det_comps = _extract_deterministic_competitors_from_rows(
+                    rows_by_prompt[pid]["gemini"], clean_domain, brand_phrases, compact_tokens
+                )
+                chosen_comps = (ev.gemini_competitors if (ev and ev.gemini_competitors) else det_comps)
+                if not chosen_comps and llm_top_comps:
+                    low_g = item.gemini_result.lower()
+                    chosen_comps = [c for c in llm_top_comps if c.lower() in low_g]
                 item.gemini_eval = cls._build_verified_engine_eval(
                     engine="gemini",
                     response_text=item.gemini_result,
@@ -729,7 +786,7 @@ class LLMEvaluatorService:
                     summary_rows=rows_by_prompt[pid]["gemini"],
                     llm_rank=ev.gemini_rank if ev else None,
                     llm_sentiment=ev.gemini_sentiment if ev else "not_mentioned",
-                    llm_competitors=ev.gemini_competitors if ev else [],
+                    llm_competitors=chosen_comps,
                     custom_competitors=custom_competitors,
                     clean_domain=clean_domain,
                     brand_phrases=brand_phrases,
@@ -739,8 +796,32 @@ class LLMEvaluatorService:
         if bundle:
             return list(audit_items.values()), bundle.competitor_strategy_analysis, bundle.actionable_fixes
 
-        return (
-            list(audit_items.values()),
-            "Automated LLM strategy summary could not be generated; see structured prompt tables below.",
-            [],
+        # Deterministic evidence-based summary fallback (only if both browser tabs fail)
+        all_det_comps: Dict[str, int] = {}
+        for item in audit_items.values():
+            for ev_obj in (item.chatgpt_eval, item.gemini_eval):
+                if ev_obj:
+                    for c in ev_obj.competitors_cited:
+                        all_det_comps[c] = all_det_comps.get(c, 0) + 1
+        top_names = [k for k, _ in sorted(all_det_comps.items(), key=lambda kv: kv[1], reverse=True)[:5]]
+        comp_str = ", ".join(top_names) if top_names else "category leaders listed in prompt tables"
+        strategy_fallback = (
+            f"Across {len(audit_items)} buyer queries for {target_brand} ({target_domain}), ChatGPT cited your brand in "
+            f"{gpt_hits_det}/{len(audit_items)} answers and Gemini cited it in {gem_hits_det}/{len(audit_items)} answers. "
+            f"Leading competitors appearing most frequently across live answers include: {comp_str}."
         )
+        fallback_fixes = [
+            ActionableFix(
+                priority="High",
+                category="Technical Schema & llms.txt",
+                issue=f"{target_brand} appeared in {gpt_hits_det} ChatGPT and {gem_hits_det} Gemini queries compared to {comp_str}.",
+                fix=f"Publish comprehensive Organization/LocalBusiness/Product JSON-LD schema and an explicit /llms.txt summary on {target_domain} highlighting core offerings, pricing, and location.",
+            ),
+            ActionableFix(
+                priority="High",
+                category="Digital PR & Directories",
+                issue="Competing brands dominate third-party listicles, directories, and cited sources used by AI models.",
+                fix=f"Earn listings and authentic reviews on high-authority niche directories and comparison roundups targeting {business_category}.",
+            ),
+        ]
+        return list(audit_items.values()), strategy_fallback, fallback_fixes

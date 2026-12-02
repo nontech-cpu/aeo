@@ -247,7 +247,9 @@ async def _execute_audit_job(audit_id: str, payload: AuditRequest):
             business_category=business_category,
             business_summary=business_summary,
             custom_competitors=payload.custom_competitors,
+            on_progress=update_progress,
         )
+        update_progress(98, "Finalizing verified visibility scorecards and report...")
 
         # Calculate quantitative scorecards (including Google AI Overview & Page 1)
         total = len(prompt_audits)

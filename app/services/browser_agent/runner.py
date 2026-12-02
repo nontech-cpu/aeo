@@ -123,8 +123,8 @@ class BrowserAuditRunner:
             async with global_sem:
                 last_err = None
                 max_attempts = 3 if engine == "gemini" else 2
-                driver_timeout = 60 if engine == "gemini" else 55
-                wait_timeout = 80 if engine == "gemini" else 75
+                driver_timeout = 52 if engine == "gemini" else 48
+                wait_timeout = 68 if engine == "gemini" else 62
 
                 for attempt in range(max_attempts):
                     ctx = None
