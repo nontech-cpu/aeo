@@ -224,20 +224,43 @@ def _split_title_and_summary(raw_text: str) -> Tuple[str, str]:
             return clean[:idx].strip(), clean[idx + len(sep):].strip()
     return _truncate_clean(clean, 70), ""
 
-def _li_is_distinct_item(li_tag) -> bool:
-    first_bold = li_tag.find(["strong", "b"], recursive=False)
-    if not first_bold:
-        children = [c for c in li_tag.children if str(c).strip()]
-        if children and getattr(children[0], "name", None) in ("strong", "b"):
-            first_bold = children[0]
-    txt = " ".join(li_tag.get_text(" ", strip=True).split())
-    if first_bold:
-        bold_txt = " ".join(first_bold.get_text(" ", strip=True).split())
-        if 2 <= len(bold_txt) <= 85 and len(txt) > len(bold_txt) + 12:
-            return True
-    return False
+def _derive_topic_and_summary(raw_text: str) -> Tuple[str, str]:
+    """Extracts a meaningful short topic label and concise summary from prose without generic placeholders."""
+    clean = " ".join((raw_text or "").split()).strip()
+    for sep in (": ", " — ", " – ", " - "):
+        idx = clean.find(sep)
+        if 2 <= idx <= 65:
+            return clean[:idx].strip(), clean[idx + len(sep):].strip()
+    # Use leading clause/words cleanly as topic label
+    for delim in (", ", ". "):
+        idx = clean.find(delim)
+        if 8 <= idx <= 48:
+            rest = clean[idx + len(delim):].strip()
+            return clean[:idx].strip(), _truncate_clean(rest or clean, 185)
+    words = clean.split()
+    if len(words) > 6:
+        topic = " ".join(words[:5]).rstrip(".,;:-")
+        return topic, _truncate_clean(clean, 185)
+    return _truncate_clean(clean, 55), _truncate_clean(clean, 185)
 
-def _extract_summary_rows(
+def _extract_li_bold_title(li_tag) -> Optional[str]:
+    first_bold = li_tag.find(["strong", "b"])
+    if not first_bold:
+        return None
+    bold_txt = " ".join(first_bold.get_text(" ", strip=True).split()).rstrip(":-– ")
+    full_txt = " ".join(li_tag.get_text(" ", strip=True).split())
+    if 2 <= len(bold_txt) <= 80 and full_txt.lower().startswith(bold_txt.lower()) and len(full_txt) > len(bold_txt) + 6:
+        return bold_txt
+    return None
+
+def _li_is_distinct_item(li_tag) -> bool:
+    return _extract_li_bold_title(li_tag) is not None
+
+def _is_brand_table_header(first_col_header: str) -> bool:
+    low = (first_col_header or "").lower().strip()
+    return any(tok in low for tok in ("brand", "resort", "hotel", "company", "agency", "provider", "option", "stay", "store", "site", "platform", "maker", "product"))
+
+def _extract_summary_rows_with_candidates(
     response_text: Optional[str],
     response_html: Optional[str],
     sources: List[str],
@@ -245,16 +268,28 @@ def _extract_summary_rows(
     brand_phrases: List[str],
     compact_tokens: List[str],
     max_rows: int = 12,
-) -> List[SummaryPointRow]:
-    if _is_execution_error(response_text):
-        return [SummaryPointRow(
+) -> Tuple[List[SummaryPointRow], List[str]]:
+    if (not response_text and not response_html) or (response_text and _is_execution_error(response_text)):
+        return ([SummaryPointRow(
             rank=None,
             point_title="Execution Failed",
             summary=_truncate_clean(response_text or "Browser execution error", 180),
             is_target_brand=False,
-        )]
+        )], [])
 
     rows: List[SummaryPointRow] = []
+    brand_candidates: List[str] = []
+
+    def _add_candidate(title: str, is_hit: bool):
+        clean_t = title.split(" (")[0].strip().rstrip(":-– ")
+        if (
+            clean_t
+            and not is_hit
+            and len(clean_t) <= 55
+            and len(clean_t.split()) <= 6
+            and clean_t not in brand_candidates
+        ):
+            brand_candidates.append(clean_t)
 
     if response_html:
         soup = BeautifulSoup(response_html, "html.parser")
@@ -265,7 +300,7 @@ def _extract_summary_rows(
             if not current_item:
                 return
             details = [d for d in current_item["details"] if d and not _is_cta_noise(d)]
-            summary_txt = _truncate_clean(" · ".join(details), 185) if details else "Recommended in AI answer"
+            summary_txt = _truncate_clean(" · ".join(details), 185) if details else "Highlighted in AI answer"
             title_txt = _truncate_clean(current_item["title"], 80)
             is_hit = _contains_target_brand(
                 f"{title_txt} {summary_txt}",
@@ -281,6 +316,8 @@ def _extract_summary_rows(
                 summary=summary_txt,
                 is_target_brand=is_hit,
             ))
+            if current_item.get("is_numbered"):
+                _add_candidate(title_txt, is_hit)
             current_item = None
 
         top_nodes = list(soup.find_all(["h2", "h3", "h4", "p", "ol", "ul", "table"], recursive=False))
@@ -294,12 +331,28 @@ def _extract_summary_rows(
 
             if tag == "table":
                 _flush_current()
+                header_cells: List[str] = []
+                first_tr = node.find("tr")
+                if first_tr:
+                    ths = first_tr.find_all("th")
+                    if ths:
+                        header_cells = [" ".join(th.get_text(" ", strip=True).split()) for th in ths]
+                first_col_is_brand = bool(header_cells) and _is_brand_table_header(header_cells[0])
+
                 for tr in node.find_all("tr"):
-                    tds = [ " ".join(td.get_text(" ", strip=True).split()) for td in tr.find_all("td") ]
+                    tds = [" ".join(td.get_text(" ", strip=True).split()) for td in tr.find_all("td")]
                     if not tds:
                         continue
                     title_txt = _truncate_clean(tds[0], 75)
-                    summary_txt = _truncate_clean(" · ".join(tds[1:]), 185) or title_txt
+                    col_parts: List[str] = []
+                    for col_idx, val in enumerate(tds[1:], start=1):
+                        if not val:
+                            continue
+                        if col_idx < len(header_cells) and header_cells[col_idx]:
+                            col_parts.append(f"{header_cells[col_idx]}: {val}")
+                        else:
+                            col_parts.append(val)
+                    summary_txt = _truncate_clean(" · ".join(col_parts), 185) or title_txt
                     is_hit = _contains_target_brand(
                         " ".join(tds), str(tr), [], clean_domain, brand_phrases, compact_tokens
                     )
@@ -309,6 +362,8 @@ def _extract_summary_rows(
                         summary=summary_txt,
                         is_target_brand=is_hit,
                     ))
+                    if first_col_is_brand:
+                        _add_candidate(title_txt, is_hit)
                     if len(rows) >= max_rows:
                         break
                 continue
@@ -319,14 +374,21 @@ def _extract_summary_rows(
                     full_txt = " ".join(li.get_text(" ", strip=True).split())
                     if not full_txt:
                         continue
-                    title_txt, rest_txt = _split_title_and_summary(full_txt)
+                    bold_t = _extract_li_bold_title(li)
+                    if bold_t:
+                        rest_txt = full_txt[len(bold_t):].lstrip(" :.-–")
+                        title_txt, summary_txt = bold_t, rest_txt
+                    else:
+                        title_txt, summary_txt = _derive_topic_and_summary(full_txt)
                     is_hit = _contains_target_brand(full_txt, str(li), [], clean_domain, brand_phrases, compact_tokens)
                     rows.append(SummaryPointRow(
                         rank=idx,
-                        point_title=title_txt,
-                        summary=_truncate_clean(rest_txt or full_txt, 185),
+                        point_title=_truncate_clean(title_txt, 80),
+                        summary=_truncate_clean(summary_txt or full_txt, 185),
                         is_target_brand=is_hit,
                     ))
+                    if bold_t:
+                        _add_candidate(title_txt, is_hit)
                     if len(rows) >= max_rows:
                         break
                 continue
@@ -334,22 +396,18 @@ def _extract_summary_rows(
             if tag == "ul":
                 lis = node.find_all("li", recursive=False)
                 is_distinct_ul = bool(lis) and any(_li_is_distinct_item(li) for li in lis)
-                if is_distinct_ul and (current_item is None or not current_item["details"]):
-                    # Discard empty section headers (e.g., "1. Best D2C Websites") that only introduce a brand list
+                if current_item is None or (is_distinct_ul and not current_item["details"]):
                     current_item = None
                     for li in lis:
                         full_txt = " ".join(li.get_text(" ", strip=True).split())
                         if not full_txt or _is_cta_noise(full_txt):
                             continue
-                        first_bold = li.find(["strong", "b"])
-                        if first_bold:
-                            bold_txt = " ".join(first_bold.get_text(" ", strip=True).split()).rstrip(":-– ")
-                            rem = full_txt
-                            if full_txt.lower().startswith(bold_txt.lower()):
-                                rem = full_txt[len(bold_txt):].lstrip(" :.-–")
-                            title_txt, summary_txt = bold_txt, rem
+                        bold_t = _extract_li_bold_title(li)
+                        if bold_t:
+                            rem = full_txt[len(bold_t):].lstrip(" :.-–")
+                            title_txt, summary_txt = bold_t, rem
                         else:
-                            title_txt, summary_txt = _split_title_and_summary(full_txt)
+                            title_txt, summary_txt = _derive_topic_and_summary(full_txt)
                         is_hit = _contains_target_brand(full_txt, str(li), [], clean_domain, brand_phrases, compact_tokens)
                         rows.append(SummaryPointRow(
                             rank=len(rows) + 1,
@@ -357,6 +415,8 @@ def _extract_summary_rows(
                             summary=_truncate_clean(summary_txt or full_txt, 185),
                             is_target_brand=is_hit,
                         ))
+                        if bold_t:
+                            _add_candidate(title_txt, is_hit)
                         if len(rows) >= max_rows:
                             break
                 elif current_item is not None:
@@ -379,6 +439,16 @@ def _extract_summary_rows(
                     "title": title_part,
                     "details": [rest_part] if rest_part else [],
                     "raw_html": str(node),
+                    "is_numbered": True,
+                }
+            elif tag in ("h2", "h3", "h4"):
+                _flush_current()
+                current_item = {
+                    "rank": len(rows) + 1,
+                    "title": _truncate_clean(txt, 75),
+                    "details": [],
+                    "raw_html": str(node),
+                    "is_numbered": False,
                 }
             elif current_item is not None:
                 if not _is_cta_noise(txt) and len(current_item["details"]) < 4:
@@ -387,7 +457,7 @@ def _extract_summary_rows(
 
         _flush_current()
 
-    # Fallback: parse clean plain text lines (numbered items or key sentences)
+    # Fallback: parse clean plain text lines (numbered items or topic-prefixed bullets)
     if not rows and response_text:
         lines = [ln.strip() for ln in response_text.splitlines() if ln.strip()]
         current_item = None
@@ -398,13 +468,15 @@ def _extract_summary_rows(
             if rank_num is not None and rem:
                 if current_item:
                     title_txt = _truncate_clean(current_item["title"], 80)
-                    sum_txt = _truncate_clean(" · ".join(current_item["details"]), 185) or "Recommended in AI answer"
+                    sum_txt = _truncate_clean(" · ".join(current_item["details"]), 185) or "Highlighted in AI answer"
+                    is_hit = _contains_target_brand(f"{title_txt} {sum_txt}", "", [], clean_domain, brand_phrases, compact_tokens)
                     rows.append(SummaryPointRow(
                         rank=current_item["rank"],
                         point_title=title_txt,
                         summary=sum_txt,
-                        is_target_brand=_contains_target_brand(f"{title_txt} {sum_txt}", "", [], clean_domain, brand_phrases, compact_tokens),
+                        is_target_brand=is_hit,
                     ))
+                    _add_candidate(title_txt, is_hit)
                 title_part, rest_part = _split_title_and_summary(rem)
                 current_item = {"rank": rank_num, "title": title_part, "details": [rest_part] if rest_part else []}
             elif current_item is not None and not _is_cta_noise(ln) and len(current_item["details"]) < 4:
@@ -413,27 +485,43 @@ def _extract_summary_rows(
                     current_item["details"].append(clean_ln)
         if current_item and len(rows) < max_rows:
             title_txt = _truncate_clean(current_item["title"], 80)
-            sum_txt = _truncate_clean(" · ".join(current_item["details"]), 185) or "Recommended in AI answer"
+            sum_txt = _truncate_clean(" · ".join(current_item["details"]), 185) or "Highlighted in AI answer"
+            is_hit = _contains_target_brand(f"{title_txt} {sum_txt}", "", [], clean_domain, brand_phrases, compact_tokens)
             rows.append(SummaryPointRow(
                 rank=current_item["rank"],
                 point_title=title_txt,
                 summary=sum_txt,
-                is_target_brand=_contains_target_brand(f"{title_txt} {sum_txt}", "", [], clean_domain, brand_phrases, compact_tokens),
+                is_target_brand=is_hit,
             ))
+            _add_candidate(title_txt, is_hit)
 
-    # Ultimate fallback for pure prose answers with no lists
+    # Clean prose fallback: derive actual topic labels from each paragraph (never "Key Point #1")
     if not rows and response_text:
-        paras = [ " ".join(p.split()) for p in response_text.split("\n") if len(p.strip()) > 25 ]
-        for idx, p in enumerate(paras[:4], start=1):
+        paras = [" ".join(p.split()) for p in response_text.split("\n") if len(p.strip()) > 35]
+        for idx, p in enumerate(paras[:6], start=1):
+            topic_txt, sum_txt = _derive_topic_and_summary(p)
             is_hit = _contains_target_brand(p, "", [], clean_domain, brand_phrases, compact_tokens)
             rows.append(SummaryPointRow(
                 rank=idx,
-                point_title=f"Key Point #{idx}",
-                summary=_truncate_clean(p, 185),
+                point_title=_truncate_clean(topic_txt, 60),
+                summary=_truncate_clean(sum_txt or p, 185),
                 is_target_brand=is_hit,
             ))
 
-    # Also detect rank if target domain matched in cited sources but not in row text
+    return rows, brand_candidates
+
+def _extract_summary_rows(
+    response_text: Optional[str],
+    response_html: Optional[str],
+    sources: List[str],
+    clean_domain: str,
+    brand_phrases: List[str],
+    compact_tokens: List[str],
+    max_rows: int = 12,
+) -> List[SummaryPointRow]:
+    rows, _ = _extract_summary_rows_with_candidates(
+        response_text, response_html, sources, clean_domain, brand_phrases, compact_tokens, max_rows=max_rows
+    )
     return rows
 
 def _extract_deterministic_rank(summary_rows: List[SummaryPointRow], response_text: Optional[str], clean_domain: str, brand_phrases: List[str], compact_tokens: List[str]) -> Optional[int]:
@@ -662,19 +750,20 @@ class LLMEvaluatorService:
 
         # Pre-compute deterministic ground-truth presence, ranks, and extracted summary rows for every prompt
         rows_by_prompt: Dict[int, Dict[str, List[SummaryPointRow]]] = {}
+        cands_by_prompt: Dict[int, Dict[str, List[str]]] = {}
         gpt_hits_det = 0
         gem_hits_det = 0
         for pid, item in audit_items.items():
-            rows_by_prompt[pid] = {
-                "chatgpt": _extract_summary_rows(
-                    item.chatgpt_result, item.chatgpt_html, item.chatgpt_sources,
-                    clean_domain, brand_phrases, compact_tokens,
-                ) if item.chatgpt_result is not None else [],
-                "gemini": _extract_summary_rows(
-                    item.gemini_result, item.gemini_html, item.gemini_sources,
-                    clean_domain, brand_phrases, compact_tokens,
-                ) if item.gemini_result is not None else [],
-            }
+            c_rows, c_cands = _extract_summary_rows_with_candidates(
+                item.chatgpt_result, item.chatgpt_html, item.chatgpt_sources,
+                clean_domain, brand_phrases, compact_tokens,
+            ) if item.chatgpt_result is not None else ([], [])
+            g_rows, g_cands = _extract_summary_rows_with_candidates(
+                item.gemini_result, item.gemini_html, item.gemini_sources,
+                clean_domain, brand_phrases, compact_tokens,
+            ) if item.gemini_result is not None else ([], [])
+            rows_by_prompt[pid] = {"chatgpt": c_rows, "gemini": g_rows}
+            cands_by_prompt[pid] = {"chatgpt": c_cands, "gemini": g_cands}
 
         # Build compact ~2-4KB strategic dossier so LLM evaluator completes in seconds instead of timing out
         dossier_lines = [
@@ -749,10 +838,7 @@ class LLMEvaluatorService:
         for pid, item in audit_items.items():
             ev = eval_map.get(pid)
             if item.chatgpt_result is not None:
-                det_comps = _extract_deterministic_competitors_from_rows(
-                    rows_by_prompt[pid]["chatgpt"], clean_domain, brand_phrases, compact_tokens
-                )
-                chosen_comps = (ev.chatgpt_competitors if (ev and ev.chatgpt_competitors) else det_comps)
+                chosen_comps = list(ev.chatgpt_competitors) if (ev and ev.chatgpt_competitors) else list(cands_by_prompt[pid]["chatgpt"])
                 if not chosen_comps and llm_top_comps:
                     low_c = item.chatgpt_result.lower()
                     chosen_comps = [c for c in llm_top_comps if c.lower() in low_c]
@@ -771,10 +857,7 @@ class LLMEvaluatorService:
                     compact_tokens=compact_tokens,
                 )
             if item.gemini_result is not None:
-                det_comps = _extract_deterministic_competitors_from_rows(
-                    rows_by_prompt[pid]["gemini"], clean_domain, brand_phrases, compact_tokens
-                )
-                chosen_comps = (ev.gemini_competitors if (ev and ev.gemini_competitors) else det_comps)
+                chosen_comps = list(ev.gemini_competitors) if (ev and ev.gemini_competitors) else list(cands_by_prompt[pid]["gemini"])
                 if not chosen_comps and llm_top_comps:
                     low_g = item.gemini_result.lower()
                     chosen_comps = [c for c in llm_top_comps if c.lower() in low_g]
